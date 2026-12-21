@@ -52,7 +52,7 @@ table{width:100%;border-collapse:collapse;font-size:14px}th{text-align:left;back
 </style>
 </head>
 <body>
-<header><h1>CA ĐOÀN – QUẢN LÝ CA VIÊN</h1><small id="hc"></small></header>
+<header><h1>CA ĐOÀN – QUẢN LÝ CA VIÊN</h1><small id="hc"></small><small id="hs"></small></header>
 <nav id="nav">
 <button data-t="home"><span>🏠</span>Tổng quan</button>
 <button data-t="members"><span>👥</span>Ca viên</button>
@@ -67,6 +67,9 @@ table{width:100%;border-collapse:collapse;font-size:14px}th{text-align:left;back
 <script src="https://cdnjs.cloudflare.com/ajax/libs/html5-qrcode/2.3.8/html5-qrcode.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-auth-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore-compat.js"></script>
 <script>
 'use strict';
 /* ===== Tiện ích ===== */
@@ -110,6 +113,45 @@ const S={members:[],sessions:[],rec:new Map(),meta:{choir:'Ca đoàn'}};
 async function loadAll(){const [m,s,r,mt]=await Promise.all(['members','sessions','records','meta'].map(x=>DB.all(x)));
  S.members=m;S.sessions=s.sort((a,b)=>b.start-a.start);S.rec=new Map(r.map(x=>[x.key,x]));S.meta={choir:'Ca đoàn'};mt.forEach(x=>S.meta[x.k]=x.v);$('#hc').textContent=S.meta.choir}
 const setMeta=(k,v)=>{S.meta[k]=v;return DB.put('meta',{k,v})};
+
+/* ===== cloud.js – đồng bộ Firebase (tùy chọn). IndexedDB trên máy vẫn là bộ nhớ chính, nên mất mạng vẫn dùng được ===== */
+const FB_CFG={apiKey:"AIzaSyDS9-mjDO8a2ZMhEss5MgSuNSpYEuf4v3Q",authDomain:"cadoanteresa-a7dec.firebaseapp.com",projectId:"cadoanteresa-a7dec",storageBucket:"cadoanteresa-a7dec.firebasestorage.app",messagingSenderId:"645302162659",appId:"1:645302162659:web:18199e131141e89a8221d6"};
+const _put=DB.put.bind(DB),_del=DB.del.bind(DB),KEYF={members:'id',sessions:'id',records:'key',meta:'k'},clean=v=>JSON.parse(JSON.stringify(v));
+const Cloud={on:false,ready:false,user:null,unsubs:[],msg:'',t:null,denied:false,
+ init(){if(!window.firebase){this.msg='Không tải được Firebase (kiểm tra kết nối mạng).';return}
+  try{firebase.initializeApp(FB_CFG);this.auth=firebase.auth();this.db=firebase.firestore();this.db.enablePersistence({synchronizeTabs:true}).catch(()=>{});
+   this.auth.onAuthStateChanged(u=>{this.user=u;u?this.attach():this.detach();this.paint()});this.ready=true}catch(e){this.msg='Lỗi Firebase: '+e.message}},
+ login(){this.denied=false;this.auth.signInWithPopup(new firebase.auth.GoogleAuthProvider()).catch(e=>toast(e.code==='auth/popup-closed-by-user'?'Đã hủy đăng nhập':'Không đăng nhập được: '+(e.code||e.message)))},
+ logout(){this.auth.signOut()},
+ push(s,v){if(this.on)this.db.collection(s).doc(String(v[KEYF[s]])).set(clean(v)).catch(()=>{})},
+ remove(s,k){if(this.on)this.db.collection(s).doc(String(k)).delete().catch(()=>{})},
+ attach(){this.detach();this.on=true;let first=true;
+  ['members','sessions','records','meta'].forEach(s=>this.unsubs.push(this.db.collection(s).onSnapshot(snap=>{
+   snap.docChanges().forEach(ch=>{if(!ch.doc.metadata.hasPendingWrites)this.apply(s,ch.type,ch.doc.data(),ch.doc.id)});this.soft();
+   if(s==='members'&&first&&!snap.metadata.fromCache){first=false;if(snap.empty&&S.members.length)confirmBox(`Kho đám mây đang trống. Đẩy dữ liệu trên máy (${S.members.length} ca viên) lên để các máy khác dùng chung?`,'Đẩy lên').then(ok=>ok&&this.pushAll())}
+  },e=>{if(this.denied)return;if(e.code==='permission-denied'){this.denied=true;toast('Tài khoản này chưa được cấp quyền truy cập dữ liệu.');this.auth.signOut()}else toast('Lỗi đồng bộ: '+(e.code||e.message))})));this.paint()},
+ detach(){this.unsubs.forEach(u=>u());this.unsubs=[];this.on=false},
+ apply(s,type,d,id){
+  if(type==='removed'){if(s==='members')S.members=S.members.filter(x=>x.id!==id);else if(s==='sessions')S.sessions=S.sessions.filter(x=>x.id!==id);else if(s==='records')S.rec.delete(id);_del(s,id).catch(()=>{});return}
+  if(s==='members'){const i=S.members.findIndex(x=>x.id===d.id);i<0?S.members.push(d):S.members[i]=d}
+  else if(s==='sessions'){const i=S.sessions.findIndex(x=>x.id===d.id);i<0?S.sessions.push(d):S.sessions[i]=d;S.sessions.sort((a,b)=>b.start-a.start)}
+  else if(s==='records')S.rec.set(d.key,d);
+  else{S.meta[d.k]=d.v;if(d.k==='choir')$('#hc').textContent=d.v}
+  _put(s,d).catch(()=>{})},
+ soft(){clearTimeout(this.t);this.t=setTimeout(()=>{refreshSess();if(tab==='home')viewHome();else if(tab==='history')listHist();else if(tab==='members')listMembers()},200)},
+ async pushAll(){if(!navigator.onLine)return toast('Cần có mạng để đẩy dữ liệu lên.');
+  const it=[...S.members.map(v=>['members',v]),...S.sessions.map(v=>['sessions',v]),...[...S.rec.values()].map(v=>['records',v]),...Object.entries(S.meta).map(([k,v])=>['meta',{k,v}])];
+  busy('Đang đẩy dữ liệu lên đám mây…');
+  try{for(let i=0;i<it.length;i+=400){const b=this.db.batch();it.slice(i,i+400).forEach(([s,v])=>b.set(this.db.collection(s).doc(String(v[KEYF[s]])),clean(v)));await b.commit()}toast('Đã đẩy '+it.length+' mục lên đám mây')}
+  catch(e){toast('Không đẩy được: '+(e.code||e.message))}finally{busy()}},
+ async wipe(){for(const s of ['members','sessions','records','meta']){const q=await this.db.collection(s).get({source:'server'});for(let i=0;i<q.docs.length;i+=400){const b=this.db.batch();q.docs.slice(i,i+400).forEach(d=>b.delete(d.ref));await b.commit()}}},
+ paint(){const hs=$('#hs');if(hs)hs.textContent=this.user?' • ☁ đồng bộ':'';const el=$('#cloudbox');if(!el)return;
+  el.innerHTML=!this.ready?`<p class="err">${esc(this.msg||'Chưa khởi tạo.')}</p>`:this.user?`<p>Đã đăng nhập: <b>${esc(this.user.email)}</b><br><span class="sm">Dữ liệu tự đồng bộ giữa các máy đăng nhập bằng tài khoản được cấp quyền.</span></p><div class="flex"><button class="btn o" id="cpu">⬆ Đẩy dữ liệu trên máy lên</button><button class="btn o" id="cout">Đăng xuất</button></div>`:`<p class="sm">Đăng nhập bằng tài khoản Google đã được cấp quyền để các máy dùng chung dữ liệu.</p><button class="btn g" id="cin">Đăng nhập Google</button>`;
+  const q=i=>$(i,el);if(q('#cin'))q('#cin').onclick=()=>this.login();if(q('#cout'))q('#cout').onclick=()=>this.logout();
+  if(q('#cpu'))q('#cpu').onclick=async()=>{if(await confirmBox('Ghi toàn bộ dữ liệu trên máy này lên đám mây? Mục trùng mã sẽ bị ghi đè.','Đẩy lên'))this.pushAll()}}};
+DB.put=async(s,v)=>{await _put(s,v);Cloud.push(s,v)};
+DB.del=async(s,k)=>{await _del(s,k);Cloud.remove(s,k)};
+
 
 /* ===== qr.js – mã QR và thẻ ca viên ===== */
 function newToken(){let t;do{const a=new Uint8Array(16);crypto.getRandomValues(a);t='CD-'+[...a].map(x=>p2(x.toString(16))).join('')}while(S.members.some(m=>m.token===t));return t}
@@ -305,22 +347,23 @@ async function importXlsx(file){
  }catch(e){toast(e.message||'Không đọc được file Excel')}finally{busy()}}
 function viewSettings(){const v=$('#view');
  v.innerHTML=`<div class="card"><h2>Tên ca đoàn</h2><input id="cn" value="${esc(S.meta.choir)}" maxlength="60"><button class="btn g" id="sv" style="margin-top:10px">Lưu tên</button><p class="sm">Tên này hiển thị trên thẻ ca viên và báo cáo.</p></div>
+ <div class="card"><h2>Đồng bộ đám mây</h2><div id="cloudbox"></div></div>
  <div class="card"><h2>Nhập từ Excel</h2><p class="sm">Nhập danh sách ca viên (tên thánh, họ tên, số điện thoại) và các buổi đã điểm danh từ sổ Excel. Có thể nhập lại nhiều lần: người đã có chỉ được cập nhật, không bị trùng; điểm danh bằng QR không bị ghi đè.</p><button class="btn g" id="xi">⬆ Chọn file Excel (.xlsx)</button><input type="file" id="xf" accept=".xlsx,.xls" hidden></div>
  <div class="card"><h2>Sao lưu &amp; khôi phục</h2><p class="sm">Dữ liệu chỉ lưu trong trình duyệt của thiết bị này. Nên sao lưu định kỳ và trước khi xóa dữ liệu trình duyệt.</p><div class="flex"><button class="btn" id="bk">⬇ Sao lưu (JSON)</button><button class="btn o" id="rs">⬆ Khôi phục từ JSON</button></div><input type="file" id="rf" accept=".json,application/json" hidden></div>
  <div class="card"><h2>Xóa toàn bộ dữ liệu</h2><p class="sm">Xóa tất cả ca viên, buổi điểm danh và lịch sử. Không thể hoàn tác.</p><button class="btn d" id="wipe">Xóa toàn bộ dữ liệu</button></div>`;
- $('#sv').onclick=async()=>{const n=$('#cn').value.trim();if(!n)return toast('Vui lòng nhập tên ca đoàn');await setMeta('choir',n);$('#hc').textContent=n;toast('Đã lưu')};
+ Cloud.paint();$('#sv').onclick=async()=>{const n=$('#cn').value.trim();if(!n)return toast('Vui lòng nhập tên ca đoàn');await setMeta('choir',n);$('#hc').textContent=n;toast('Đã lưu')};
  $('#xi').onclick=()=>$('#xf').click();$('#xf').onchange=e=>{const f=e.target.files[0];e.target.value='';if(f)importXlsx(f)};
  $('#bk').onclick=backup;$('#rs').onclick=()=>$('#rf').click();
  $('#rf').onchange=async e=>{const f=e.target.files[0];e.target.value='';if(!f)return;
   try{const d=JSON.parse(await f.text());if(!Array.isArray(d.members)||!Array.isArray(d.sessions)||!Array.isArray(d.records))throw 0;
    if(!await confirmBox(`Khôi phục sẽ <b>thay thế toàn bộ</b> dữ liệu hiện tại bằng bản sao lưu (${d.members.length} ca viên, ${d.sessions.length} buổi). Tiếp tục?`,'Khôi phục'))return;
-   await DB.replaceAll(d);await loadAll();toast('Đã khôi phục dữ liệu');go('home')}catch(x){toast('File sao lưu không hợp lệ')}};
+   busy('Đang khôi phục…');try{if(Cloud.on)await Cloud.wipe();await DB.replaceAll(d);await loadAll();if(Cloud.on)await Cloud.pushAll()}finally{busy()}toast('Đã khôi phục dữ liệu');go('home')}catch(x){toast('File sao lưu không hợp lệ')}};
  $('#wipe').onclick=async()=>{if(!await confirmBox('Xóa <b>toàn bộ</b> ca viên và lịch sử điểm danh? Hãy sao lưu trước nếu cần.','Xóa hết'))return;
-  if(!await confirmBox('Xác nhận lần cuối: dữ liệu sẽ bị xóa vĩnh viễn.','Xóa vĩnh viễn'))return;await DB.replaceAll({});await loadAll();toast('Đã xóa toàn bộ dữ liệu');go('home')}}
+  if(!await confirmBox('Xác nhận lần cuối: dữ liệu sẽ bị xóa vĩnh viễn.','Xóa vĩnh viễn'))return;busy('Đang xóa…');try{if(Cloud.on)await Cloud.wipe();await DB.replaceAll({});await loadAll()}finally{busy()}toast('Đã xóa toàn bộ dữ liệu');go('home')}}
 (async()=>{
  try{await DB.open();await loadAll();navigator.storage&&navigator.storage.persist&&navigator.storage.persist()}
  catch(e){$('#view').innerHTML='<div class="card empty err">Không mở được bộ nhớ IndexedDB của trình duyệt (có thể đang ở chế độ ẩn danh).</div>';return}
- $('#nav').onclick=e=>{const b=e.target.closest('button[data-t]');if(b)go(b.dataset.t)};go('home')})();
+ $('#nav').onclick=e=>{const b=e.target.closest('button[data-t]');if(b)go(b.dataset.t)};go('home');Cloud.init()})();
 </script>
 </body>
 </html>
